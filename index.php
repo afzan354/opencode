@@ -44,36 +44,119 @@ function h($v): string
     return htmlspecialchars((string) $v, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 }
 
-function detectHome(): string
+/**
+ * Semua kandidat folder home yang masuk akal di mesin ini.
+ *
+ * Kenapa tidak pakai USERPROFILE saja: kalau Laragon/Apache dijalankan
+ * sebagai Windows service, variabel lingkungan user bisa kosong atau
+ * menunjuk ke profil SYSTEM. Hasilnya path config jadi kosong dan form
+ * gagal dengan pesan "Path config harus berakhir .json".
+ *
+ * @return array<int,string> folder home yang benar-benar ada
+ */
+function candidateHomes(): array
 {
+    $raw = [];
+    $push = static function ($v) use (&$raw): void {
+        if (is_string($v)) {
+            $v = trim($v);
+            if ($v !== '') {
+                $raw[] = rtrim($v, "\\/");
+            }
+        }
+    };
+
     foreach (['USERPROFILE', 'HOME'] as $k) {
+        $push(getenv($k));
+        $push(isset($_SERVER[$k]) ? (string) $_SERVER[$k] : null);
+    }
+
+    $drive = getenv('HOMEDRIVE');
+    $hpath = getenv('HOMEPATH');
+    if (is_string($drive) && is_string($hpath) && $drive !== '' && $hpath !== '') {
+        $push($drive . $hpath);
+    }
+
+    // APPDATA = <home>\AppData\Roaming  →  naik dua level = <home>
+    foreach (['APPDATA', 'LOCALAPPDATA'] as $k) {
         $v = getenv($k);
         if (is_string($v) && $v !== '') {
-            return $v;
-        }
-        if (isset($_SERVER[$k]) && is_string($_SERVER[$k]) && $_SERVER[$k] !== '') {
-            return $_SERVER[$k];
+            $push(dirname(dirname($v)));
         }
     }
-    $u = getenv('USERNAME');
-    if (!is_string($u) || $u === '') {
-        $u = isset($_SERVER['USERNAME']) ? (string) $_SERVER['USERNAME'] : '';
+
+    // akun yang menjalankan proses PHP
+    $cu = get_current_user();
+    if (is_string($cu) && $cu !== '') {
+        $push('C:\\Users\\' . $cu);
     }
-    if (PHP_OS_FAMILY === 'Windows' && $u !== '') {
-        return 'C:\\Users\\' . $u;
+
+    // scan C:\Users\*  — paling andal saat deploy ke banyak laptop
+    if (PHP_OS_FAMILY === 'Windows') {
+        $skip = ['public', 'default', 'default user', 'defaultuser0', 'all users', 'wsiaccount'];
+        foreach (glob('C:\\Users\\*', GLOB_ONLYDIR) ?: [] as $dir) {
+            if (in_array(strtolower(basename($dir)), $skip, true)) {
+                continue;
+            }
+            $push($dir);
+        }
     }
-    return '';
+
+    $seen = [];
+    foreach ($raw as $home) {
+        if ($home === '' || !is_dir($home)) {
+            continue;
+        }
+        $seen[strtolower($home)] = $home;
+    }
+
+    return array_values($seen);
+}
+
+function configPathFor(string $home): string
+{
+    return rtrim($home, "\\/") . DIRECTORY_SEPARATOR . '.config'
+        . DIRECTORY_SEPARATOR . 'opencode'
+        . DIRECTORY_SEPARATOR . 'opencode.json';
 }
 
 function defaultConfigPath(): string
 {
-    $home = detectHome();
-    if ($home === '') {
+    $homes = candidateHomes();
+    return $homes ? configPathFor($homes[0]) : '';
+}
+
+/**
+ * Rapikan path yang diketik user supaya tidak lagi gagal karena
+ * "tidak berakhiran .json":
+ *
+ *   C:\Users\budi\.config\opencode      → ...\opencode\opencode.json
+ *   C:\Users\budi\.config\opencode\     → ...\opencode\opencode.json
+ *   C:\Users\budi\.config\opencode\a    → ...\opencode\a.json
+ *   C:\Users\budi\.config\opencode\a.json → tidak diubah
+ */
+function normalizeConfigPath(string $p): string
+{
+    $p = trim($p);
+    if ($p === '') {
         return '';
     }
-    return rtrim($home, "\\/") . DIRECTORY_SEPARATOR . '.config'
-        . DIRECTORY_SEPARATOR . 'opencode'
-        . DIRECTORY_SEPARATOR . 'opencode.json';
+    $p = str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $p);
+    $p = rtrim($p, DIRECTORY_SEPARATOR);
+    if ($p === '') {
+        return '';
+    }
+    if (preg_match('/\.json$/i', $p)) {
+        return $p;
+    }
+
+    $base = basename($p);
+    // segmen terakhir tanpa titik = dianggap folder, bukan nama file
+    if (!str_contains($base, '.')) {
+        return $p . DIRECTORY_SEPARATOR . 'opencode.json';
+    }
+
+    return $p;
 }
 
 /** @return array{0:string,1:int,2:string,3:int} body, status, error, ms */
@@ -190,6 +273,17 @@ foreach (['set_default', 'tools', 'verify'] as $cb) {
     if ($_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST[$cb])) {
         $form[$cb] = '0';
     }
+}
+
+// dropdown preset path menang atas isi kotak teks
+$preset = isset($_POST['config_preset']) ? trim((string) $_POST['config_preset']) : '';
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && $preset !== '' && $preset !== '__custom__') {
+    $form['config_path'] = $preset;
+}
+
+// kalau masih kosong (autodetect gagal), coba lagi sekali
+if ($form['config_path'] === '') {
+    $form['config_path'] = defaultConfigPath();
 }
 
 /**
@@ -319,7 +413,8 @@ if ($action === 'save') {
     $apiKey    = $form['api_key'];
     $modelId   = $form['model'];
     $pid       = $form['provider_id'] !== '' ? $form['provider_id'] : slugify((string) parse_url($baseUrl, PHP_URL_HOST));
-    $cfgTarget = $form['config_path'];
+    $cfgTarget = normalizeConfigPath($form['config_path']);
+    $form['config_path'] = $cfgTarget; // tampilkan hasil normalisasi di form
 
     if (!preg_match('#^https?://[^/\s]+#i', $baseUrl)) {
         $errors[] = 'Base URL harus diawali http:// atau https://';
@@ -333,8 +428,11 @@ if ($action === 'save') {
     if (!preg_match('/^[a-zA-Z0-9_.-]+$/', $pid)) {
         $errors[] = 'Nama provider hanya boleh huruf, angka, titik, minus, underscore.';
     }
-    if ($cfgTarget === '' || !preg_match('/\.json$/i', $cfgTarget)) {
-        $errors[] = 'Path config harus berakhir .json';
+    if ($cfgTarget === '') {
+        $errors[] = 'Path config kosong dan folder home tidak terdeteksi. '
+            . 'Isi manual, contoh: C:\\Users\\nama\\.config\\opencode\\opencode.json';
+    } elseif (!preg_match('/\.json$/i', $cfgTarget)) {
+        $errors[] = 'Path config harus berakhir .json (nilai sekarang: "' . $cfgTarget . '")';
     }
 
     $limits = null;
@@ -481,6 +579,14 @@ if ($action === 'save') {
  * ------------------------------------------------------------------ */
 
 $modelRef = ($form['provider_id'] !== '' ? $form['provider_id'] : 'custom') . '/' . $form['model'];
+
+// kandidat path config yang bisa dipilih (satu per akun Windows yang terdeteksi)
+$homes   = candidateHomes();
+$presets = [];
+foreach ($homes as $hm) {
+    $presets[] = configPathFor($hm);
+}
+$pathIsPreset = in_array($form['config_path'], $presets, true);
 ?>
 <!doctype html>
 <html lang="id">
@@ -599,9 +705,22 @@ $modelRef = ($form['provider_id'] !== '' ? $form['provider_id'] : 'custom') . '/
     </div>
 
     <label>Path config OpenCode
-      <span class="hint">— biasanya sudah benar, tidak perlu diubah</span>
+      <span class="hint">— pilih akun yang benar, atau ketik manual</span>
     </label>
+    <?php if ($presets): ?>
+    <select name="config_preset">
+      <option value="__custom__"<?= $pathIsPreset ? '' : ' selected' ?>>— ketik manual di bawah —</option>
+      <?php foreach ($presets as $pp): ?>
+        <option value="<?= h($pp) ?>"<?= $pp === $form['config_path'] ? ' selected' : '' ?>><?= h($pp) ?><?= is_file($pp) ? '  (sudah ada)' : '' ?></option>
+      <?php endforeach; ?>
+    </select>
+    <?php endif; ?>
     <input type="text" name="config_path" value="<?= h($form['config_path']) ?>" placeholder="C:\Users\nama\.config\opencode\opencode.json">
+    <?php if (!$presets): ?>
+      <p class="note" style="color:var(--warn)">Folder home tidak terdeteksi otomatis. Ketik path lengkap, contoh: <span class="kbd">C:\Users\nama\.config\opencode\opencode.json</span></p>
+    <?php else: ?>
+      <p class="note">Kalau path menunjuk folder (tanpa <span class="kbd">.json</span>), otomatis ditambah <span class="kbd">opencode.json</span>.</p>
+    <?php endif; ?>
 
     <div class="check">
       <input type="checkbox" id="verify" name="verify" value="1"<?= $form['verify'] === '1' ? ' checked' : '' ?>>
@@ -622,6 +741,39 @@ $modelRef = ($form['provider_id'] !== '' ? $form['provider_id'] : 'custom') . '/
     </div>
     <p class="note">Model akan muncul di OpenCode sebagai <span class="kbd"><?= h($modelRef) ?></span>. Config dibaca ulang otomatis — tidak perlu restart OpenCode.</p>
   </form>
+
+  <details class="card">
+    <summary style="cursor:pointer;font-weight:700;font-size:13px">Info lingkungan (kalau path config salah, buka ini)</summary>
+    <div style="margin-top:14px">
+      <table style="width:100%;border-collapse:collapse;font:12px ui-monospace,Consolas,monospace">
+        <?php
+        $envRows = [
+            'USERPROFILE'      => getenv('USERPROFILE'),
+            'APPDATA'          => getenv('APPDATA'),
+            'USERNAME'         => getenv('USERNAME'),
+            'Akun proses PHP'  => get_current_user(),
+            'PHP SAPI'         => PHP_SAPI,
+            'Path terpilih'    => $form['config_path'],
+        ];
+        foreach ($envRows as $k => $v): ?>
+          <tr>
+            <td style="padding:5px 10px 5px 0;color:var(--muted);white-space:nowrap;vertical-align:top"><?= h($k) ?></td>
+            <td style="padding:5px 0;word-break:break-all"><?= h($v === false || $v === null || $v === '' ? '(kosong)' : (string) $v) ?></td>
+          </tr>
+        <?php endforeach; ?>
+      </table>
+      <label style="margin-top:16px">Folder home yang terdeteksi</label>
+      <?php if ($homes): ?>
+        <ul style="margin:0;padding-left:18px;font:12px ui-monospace,Consolas,monospace">
+          <?php foreach ($homes as $hm): ?>
+            <li style="padding:3px 0"><?= h($hm) ?><?= is_file(configPathFor($hm)) ? ' <span style="color:var(--ok)">— opencode.json ada</span>' : '' ?></li>
+          <?php endforeach; ?>
+        </ul>
+      <?php else: ?>
+        <p class="note" style="color:var(--warn)">Tidak ada folder home yang bisa dibaca PHP. Ketik path manual di atas.</p>
+      <?php endif; ?>
+    </div>
+  </details>
 
   <?php if ($after !== null): ?>
   <div class="card">
